@@ -1709,6 +1709,139 @@ export const updateUserRoles = createServerFn({ method: "POST" })
     return { success: true };
   });
 
+// ---- GENERATE EVIDENCE SIGNED URL (FEAT-003, F-V1) ----
+// Replaces the client-side openSignedUrl in app.course-files.tsx with a
+// server function that enforces canAccessCourseFile RBAC and writes an
+// audit_log entry for every view or download.
+export const generateEvidenceSignedUrl = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) =>
+    z.object({
+      evidenceId: z.string().uuid(),
+      download: z.boolean().optional(),
+    }).parse(d),
+  )
+  .handler(async ({ data, context }: any) => {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const actorId = context.userId;
+
+    // Load the evidence row to get its storage path and parent course_file_id
+    const { data: ev, error: evErr } = await supabaseAdmin
+      .from("course_file_evidence")
+      .select("id, storage_path, file_name, course_file_id")
+      .eq("id", data.evidenceId)
+      .maybeSingle();
+    if (evErr || !ev) throw new Error("Evidence record not found");
+
+    // Load the course_file to get its teaching_assignment
+    const { data: cf, error: cfErr } = await supabaseAdmin
+      .from("course_files")
+      .select("id, assignment_id")
+      .eq("id", ev.course_file_id)
+      .maybeSingle();
+    if (cfErr || !cf) throw new Error("Course file not found");
+
+    // Load the teaching_assignment to resolve faculty_id and department_id
+    const { data: ta, error: taErr } = await supabaseAdmin
+      .from("teaching_assignments")
+      .select("faculty_id, profiles(department_id)")
+      .eq("id", cf.assignment_id)
+      .maybeSingle();
+    if (taErr || !ta) throw new Error("Teaching assignment not found");
+
+    const facultyId: string | null = (ta as any).faculty_id ?? null;
+    const departmentId: string | null = (ta as any).profiles?.department_id ?? null;
+
+    // Enforce RBAC via canAccessCourseFile
+    const { primaryRole, hodDeptId } = await getRoleAndDept(actorId);
+    if (!canAccessCourseFile(actorId, primaryRole, hodDeptId, { facultyId, departmentId })) {
+      throw new Error("Unauthorized: cannot access this course file evidence");
+    }
+
+    const EXPIRY = 300;
+    const signOptions = data.download ? { download: ev.file_name } : undefined;
+    const { data: signed, error: signErr } = await supabaseAdmin.storage
+      .from("sargs-documents")
+      .createSignedUrl(ev.storage_path, EXPIRY, signOptions);
+    if (signErr || !signed?.signedUrl) throw new Error("Could not generate signed URL");
+
+    // Audit log
+    await supabaseAdmin.from("audit_log").insert({
+      actor_id: actorId,
+      action: data.download ? "course_file.download" : "course_file.view",
+      entity_type: "course_file_evidence",
+      entity_id: data.evidenceId,
+      metadata: { signed_url_expiry: EXPIRY },
+    });
+
+    return { signedUrl: signed.signedUrl };
+  });
+
+// ---- GENERATE VAULT DOCUMENT SIGNED URL (FEAT-003, F-V2) ----
+// Provides an authorized view/download path for faculty_documents (vault) that
+// was previously missing. Enforces owner-or-reviewer RBAC and writes an
+// audit_log entry.
+export const generateVaultDocumentSignedUrl = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) =>
+    z.object({
+      documentId: z.string().uuid(),
+      download: z.boolean().optional(),
+    }).parse(d),
+  )
+  .handler(async ({ data, context }: any) => {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const actorId = context.userId;
+
+    // Load the vault document row
+    const { data: doc, error: docErr } = await supabaseAdmin
+      .from("faculty_documents")
+      .select("id, storage_path, file_name, faculty_id")
+      .eq("id", data.documentId)
+      .maybeSingle();
+    if (docErr || !doc) throw new Error("Vault document not found");
+
+    const { primaryRole, hodDeptId } = await getRoleAndDept(actorId);
+
+    // Owner check
+    const isOwner = doc.faculty_id === actorId;
+    // Global reviewers / admin
+    const isGlobalReviewer = ["super_admin", "principal", "dean", "admin_staff"].includes(primaryRole);
+
+    // HOD scoped to their department
+    let isHodInDept = false;
+    if (primaryRole === "hod" && hodDeptId) {
+      const { data: ownerProfile } = await supabaseAdmin
+        .from("profiles")
+        .select("department_id")
+        .eq("id", doc.faculty_id)
+        .maybeSingle();
+      isHodInDept = ownerProfile?.department_id === hodDeptId;
+    }
+
+    if (!isOwner && !isGlobalReviewer && !isHodInDept) {
+      throw new Error("Unauthorized: cannot access this vault document");
+    }
+
+    const EXPIRY = 300;
+    const signOptions = data.download ? { download: doc.file_name } : undefined;
+    const { data: signed, error: signErr } = await supabaseAdmin.storage
+      .from("sargs-documents")
+      .createSignedUrl(doc.storage_path, EXPIRY, signOptions);
+    if (signErr || !signed?.signedUrl) throw new Error("Could not generate signed URL");
+
+    // Audit log
+    await supabaseAdmin.from("audit_log").insert({
+      actor_id: actorId,
+      action: data.download ? "faculty_doc.download" : "faculty_doc.view",
+      entity_type: "faculty_documents",
+      entity_id: data.documentId,
+      metadata: { signed_url_expiry: EXPIRY },
+    });
+
+    return { signedUrl: signed.signedUrl };
+  });
+
 // ---- LIST USERS WITH ROLES (F-R4) ----
 // Moves the roles-page user/role list behind a server function gated to
 // super_admin so the anon client no longer performs direct reads.
